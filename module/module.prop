@@ -1,0 +1,6 @@
+id=onn_stremio_fel
+name=onn 4K Pro Stremio DV FEL
+version=2026.12.15.1
+versionCode=2026121501
+author=kushmint
+description=Dolby Vision profile 7 FEL in Stremio's built-in ExoPlayer (needs Zygisk and the onn_dvfel module).
