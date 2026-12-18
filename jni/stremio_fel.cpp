@@ -1,195 +1,158 @@
-// onn_stremio_fel: Dolby Vision profile 7 FEL for Stremio's built-in ExoPlayer
-// on the onn 4K Pro.
+// cube3_stremio_fel: Dolby Vision profile 7 FEL for Stremio's built-in ExoPlayer
+// on Fire TV Cube 3rd Gen (gazelle, OMX.amlogic.*) and Android 10+ Codec2 boxes.
 //
-// Derived from kushmint's onn_syncler_fel (ONN4k-SynclerPatchModule). Zygisk module, active only in
-// the Stremio packages below. It replaces the JNI natives of android.media.MediaCodec and does what
-// Kodi FEL's AndroidFEL.cpp does around the base layer decoder:
-//   configure:        a video/dolby-vision HEVC profile on a non-dvhe Amlogic DV decoder (the box hides
-//                     every DV profile, so ExoPlayer takes the first DV decoder: dav1, the AV1 one)
-//                     -> swapped to c2.amlogic.dolby-vision.dvhe.decoder (as Kodi FEL item 4)
-//                     video/dolby-vision with profile DvheDtb (P7) -> profile DvheSt (8.1, as Kodi on jarvis2)
-//   first AU:         dvfp_probe -> dvfp_open(FEL) (or CONVERT for MEL / no module)
-//   every AU:         dvfp_filter -> queue the result -> dvfp_commit(pts) / dvfp_drop
-//   flush:            dvfp_flush;  stop / reset / release: dvfp_close
-// libdvfelplay (the released build) is read from the module dir before specialization and loaded from a memfd.
-//
-// GPL-2.0-or-later (it drives libdvfelplay, GPL-2.0-or-later).
+// Derived from kushmint's onn_stremio_fel / onn_syncler_fel. GPL-2.0-or-later.
 
-#include <android/dlext.h>
-#include <android/log.h>
-#include <dlfcn.h>
-#include <fcntl.h>
 #include <jni.h>
-#include <pthread.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
+#include "codec_policy.hpp"
+#include "fel_engine.hpp"
 #include "zygisk.hpp"
 
-#define TAG "StremioFEL"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+namespace {
 
-// Stremio (Play Store, Android TV / mobile).
-static const char* const kTargetPackages[] = {"com.stremio.one"};
-static const char* kLibName = "libdvfelplay.so";
+using namespace stremio_fel;
 
-// ---- libdvfelplay API (include/dvfelplay.h, API version 1), resolved with dlsym ----
-struct dvfp;
-struct dvfp_rpu_info
-{
-  int has_rpu;
-  int profile;
-  int el_type;
-  int has_el;
-};
-enum
-{
-  DVFP_EL_NONE = 0,
-  DVFP_EL_MEL = 1,
-  DVFP_EL_FEL = 2
-};
-enum
-{
-  DVFP_MODE_CONVERT = 0,
-  DVFP_MODE_FEL = 1
-};
-struct dvfp_stats
-{
-  uint64_t composed, mapped_only, passthrough, no_el_skipped, el_decoded, el_inputs, el_outputs,
-      el_overflow, no_crc_match, stale;
-  double gpu_ms_avg, gpu_ms_max;
+constexpr const char* kTargetPackages[] = {"com.stremio.one"};
+constexpr int kBufferFlagCodecConfig = 2;
+
+enum class SetupArity {
+  Unknown,
+  Legacy3,
+  Api31Plus5,
 };
 
-static struct
-{
-  int (*api_version)(void);
-  const char* (*version)(void);
-  int (*available)(void);
-  const char* (*module_version)(char*, size_t);
-  int (*probe)(const uint8_t*, size_t, dvfp_rpu_info*);
-  dvfp* (*open)(int, int, int);
-  void (*close)(dvfp*);
-  int (*filter)(dvfp*, const uint8_t*, size_t, const uint8_t**, size_t*);
-  void (*commit)(dvfp*, int64_t);
-  void (*drop)(dvfp*);
-  void (*flush)(dvfp*);
-  void (*get_stats)(const dvfp*, dvfp_stats*);
-} F;
-static bool g_libOk = false;
+struct StateInactive {};
 
-// MediaCodecInfo.CodecProfileLevel
-static const int kDvheDtb = 0x80; // profile 7
-static const int kDvheSt = 0x100; // profile 8
-static const int kBufferFlagCodecConfig = 2;
-static const char* kHevcDecoder = "c2.amlogic.hevc.decoder";
-static const char* kDvheDecoder = "c2.amlogic.dolby-vision.dvhe.decoder";
-static const char* kAmlDvPrefix = "c2.amlogic.dolby-vision.";
+struct StateProbingP7 {
+  int width = 0;
+  int height = 0;
+  int probes = 0;
+};
 
-// MediaCodecInfo.CodecProfileLevel Dolby Vision profiles carried in HEVC (dvhe/dvh1):
-// DvheDer 0x4, DvheDen 0x8, DvheDtr 0x10, DvheStn 0x20 (P5), DvheDth 0x40, DvheDtb 0x80 (P7), DvheSt 0x100 (P8)
-static bool isHevcDvProfile(int p)
-{
-  return p == 0x4 || p == 0x8 || p == 0x10 || p == 0x20 || p == 0x40 || p == 0x80 || p == 0x100;
-}
+struct StateActiveFel {
+  FelHandle handle;
+};
 
-// ---- per MediaCodec state ----
-struct CodecState
-{
+struct StatePassthrough {};
+
+using StreamState = std::variant<StateInactive, StateProbingP7, StateActiveFel, StatePassthrough>;
+
+struct CodecSlot {
   jweak ref = nullptr;
   std::mutex lock;
-  bool candidate = false; // configured as DV P7 with a surface, FEL library usable
-  int width = 0, height = 0;
-  int probes = 0;
-  bool decided = false; // probed: handle opened or passthrough chosen
-  dvfp* h = nullptr;
-  uint64_t queued = 0, filtered = 0, shrunk_bytes = 0, too_big = 0, drops = 0;
-  // from native_setup / native_setCallback, for the P8 decoder swap
-  std::string name;
-  bool setupKnown = false, nameIsType = false;
-  jint pid = -1, uid = -1;
-  jobject callback = nullptr; // global ref
+  CodecIdentity identity{};
+  jint pid = -1;
+  jint uid = -1;
+  jobject callback = nullptr; // global ref; destroyed via CodecRegistry / h_setCallback with valid JNIEnv*
+  bool released = false;
+  StreamState stream = StateInactive{};
 };
 
-static std::mutex g_mapLock;
-static std::vector<CodecState*> g_states;
+FelLibrary g_felLib;
+bool g_felReady = false;
+SetupArity g_setupArity = SetupArity::Unknown;
 
-static CodecState* findState(JNIEnv* env, jobject thiz, bool create)
-{
-  std::lock_guard<std::mutex> g(g_mapLock);
-  for (CodecState* s : g_states)
-    if (env->IsSameObject(s->ref, thiz))
-      return s;
-  if (!create)
-    return nullptr;
-  CodecState* s = new CodecState();
-  s->ref = env->NewWeakGlobalRef(thiz);
-  g_states.push_back(s);
-  return s;
-}
+void (*o_setup3)(JNIEnv*, jobject, jstring, jboolean, jboolean) = nullptr;
+void (*o_setup5)(JNIEnv*, jobject, jstring, jboolean, jboolean, jint, jint) = nullptr;
+void (*o_setCallback)(JNIEnv*, jobject, jobject) = nullptr;
+void (*o_configure)(JNIEnv*, jobject, jobjectArray, jobjectArray, jobject, jobject, jobject, jint) = nullptr;
+void (*o_queueInputBuffer)(JNIEnv*, jobject, jint, jint, jint, jlong, jint) = nullptr;
+jobject (*o_getBuffer)(JNIEnv*, jobject, jboolean, jint) = nullptr;
+void (*o_flush)(JNIEnv*, jobject) = nullptr;
+void (*o_stop)(JNIEnv*, jobject) = nullptr;
+void (*o_reset)(JNIEnv*, jobject) = nullptr;
+void (*o_release)(JNIEnv*, jobject) = nullptr;
 
-static void dropState(JNIEnv* env, jobject thiz)
-{
-  std::lock_guard<std::mutex> g(g_mapLock);
-  for (size_t i = 0; i < g_states.size(); i++)
-  {
-    if (env->IsSameObject(g_states[i]->ref, thiz))
+class CodecRegistry {
+public:
+  std::shared_ptr<CodecSlot> find(JNIEnv* env, jobject thiz, bool create) {
+    std::shared_ptr<CodecSlot> result;
+    std::vector<std::shared_ptr<CodecSlot>> dead;
     {
-      env->DeleteWeakGlobalRef(g_states[i]->ref);
-      if (g_states[i]->callback)
-        env->DeleteGlobalRef(g_states[i]->callback);
-      delete g_states[i];
-      g_states.erase(g_states.begin() + i);
-      return;
+      std::lock_guard<std::mutex> g(mutex_);
+      pruneLocked(env, dead);
+      for (const auto& s : slots_) {
+        if (env->IsSameObject(s->ref, thiz)) {
+          result = s;
+          break;
+        }
+      }
+      if (!result && create) {
+        result = std::make_shared<CodecSlot>();
+        result->ref = env->NewWeakGlobalRef(thiz);
+        slots_.push_back(result);
+      }
+    }
+    cleanupRemoved(env, dead, "gc");
+    return result;
+  }
+
+  void drop(JNIEnv* env, jobject thiz) {
+    std::vector<std::shared_ptr<CodecSlot>> removed;
+    {
+      std::lock_guard<std::mutex> g(mutex_);
+      for (size_t i = 0; i < slots_.size();) {
+        auto& s = slots_[i];
+        if (env->IsSameObject(s->ref, nullptr) || env->IsSameObject(s->ref, thiz)) {
+          env->DeleteWeakGlobalRef(s->ref);
+          s->ref = nullptr;
+          removed.push_back(std::move(s));
+          slots_.erase(slots_.begin() + static_cast<ptrdiff_t>(i));
+        } else {
+          ++i;
+        }
+      }
+    }
+    cleanupRemoved(env, removed, "release");
+  }
+
+private:
+  void pruneLocked(JNIEnv* env, std::vector<std::shared_ptr<CodecSlot>>& dead) {
+    for (size_t i = 0; i < slots_.size();) {
+      auto& s = slots_[i];
+      if (env->IsSameObject(s->ref, nullptr)) {
+        env->DeleteWeakGlobalRef(s->ref);
+        s->ref = nullptr;
+        dead.push_back(std::move(s));
+        slots_.erase(slots_.begin() + static_cast<ptrdiff_t>(i));
+      } else {
+        ++i;
+      }
     }
   }
-}
 
-static void closeHandleLocked(CodecState* s, const char* why)
-{
-  if (s->h)
-  {
-    dvfp_stats st{};
-    F.get_stats(s->h, &st);
-    LOGI("close (%s): queued %llu filtered %llu shrunk %llu B too_big %llu drops %llu | composed %llu "
-         "mapped_only %llu passthrough %llu el_in %llu el_out %llu el_decoded %llu overflow %llu "
-         "no_crc %llu stale %llu",
-         why, (unsigned long long)s->queued, (unsigned long long)s->filtered,
-         (unsigned long long)s->shrunk_bytes, (unsigned long long)s->too_big,
-         (unsigned long long)s->drops, (unsigned long long)st.composed,
-         (unsigned long long)st.mapped_only, (unsigned long long)st.passthrough,
-         (unsigned long long)st.el_inputs, (unsigned long long)st.el_outputs,
-         (unsigned long long)st.el_decoded, (unsigned long long)st.el_overflow,
-         (unsigned long long)st.no_crc_match, (unsigned long long)st.stale);
-    F.close(s->h);
-    s->h = nullptr;
+  static void cleanupRemoved(JNIEnv* env, std::vector<std::shared_ptr<CodecSlot>>& removed,
+                             const char* why) {
+    for (auto& s : removed) {
+      std::lock_guard<std::mutex> g(s->lock);
+      s->released = true;
+      if (s->callback) {
+        env->DeleteGlobalRef(s->callback);
+        s->callback = nullptr;
+      }
+      if (auto* active = std::get_if<StateActiveFel>(&s->stream))
+        active->handle.reset(why);
+      s->stream = StateInactive{};
+    }
   }
-  s->decided = false;
-  s->probes = 0;
-  s->queued = s->filtered = s->shrunk_bytes = s->too_big = s->drops = 0;
-}
 
-// ---- original natives ----
-static void (*o_setup)(JNIEnv*, jobject, jstring, jboolean, jboolean, jint, jint);
-static void (*o_setCallback)(JNIEnv*, jobject, jobject);
-static void (*o_configure)(JNIEnv*, jobject, jobjectArray, jobjectArray, jobject, jobject, jobject, jint);
-static void (*o_queueInputBuffer)(JNIEnv*, jobject, jint, jint, jint, jlong, jint);
-static jobject (*o_getBuffer)(JNIEnv*, jobject, jboolean, jint);
-static void (*o_flush)(JNIEnv*, jobject);
-static void (*o_stop)(JNIEnv*, jobject);
-static void (*o_reset)(JNIEnv*, jobject);
-static void (*o_release)(JNIEnv*, jobject);
+  std::mutex mutex_;
+  std::vector<std::shared_ptr<CodecSlot>> slots_;
+};
 
-static std::string jstr(JNIEnv* env, jstring s)
-{
+CodecRegistry g_registry;
+
+std::string jstr(JNIEnv* env, jstring s) {
   if (!s)
     return {};
   const char* c = env->GetStringUTFChars(s, nullptr);
@@ -199,537 +162,557 @@ static std::string jstr(JNIEnv* env, jstring s)
   return r;
 }
 
-static bool intValue(JNIEnv* env, jobject o, int* out)
-{
+bool intValue(JNIEnv* env, jobject o, int* out) {
   if (!o)
     return false;
   jclass ic = env->FindClass("java/lang/Integer");
-  bool ok = env->IsInstanceOf(o, ic);
-  if (ok)
-  {
+  if (!ic) {
+    if (env->ExceptionCheck())
+      env->ExceptionClear();
+    return false;
+  }
+  bool ok = env->IsInstanceOf(o, ic) != JNI_FALSE;
+  if (ok) {
     jmethodID iv = env->GetMethodID(ic, "intValue", "()I");
-    *out = env->CallIntMethod(o, iv);
+    if (iv)
+      *out = env->CallIntMethod(o, iv);
+    else
+      ok = false;
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      ok = false;
+    }
   }
   env->DeleteLocalRef(ic);
   return ok;
 }
 
-static jobject newInteger(JNIEnv* env, int v)
-{
+jobject newInteger(JNIEnv* env, int v) {
   jclass ic = env->FindClass("java/lang/Integer");
+  if (!ic) {
+    if (env->ExceptionCheck())
+      env->ExceptionClear();
+    return nullptr;
+  }
   jmethodID vo = env->GetStaticMethodID(ic, "valueOf", "(I)Ljava/lang/Integer;");
-  jobject r = env->CallStaticObjectMethod(ic, vo, v);
+  jobject r = vo ? env->CallStaticObjectMethod(ic, vo, v) : nullptr;
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    r = nullptr;
+  }
   env->DeleteLocalRef(ic);
   return r;
 }
 
-static void h_setup(JNIEnv* env, jobject thiz, jstring name, jboolean nameIsType, jboolean encoder,
-                    jint pid, jint uid)
-{
-  o_setup(env, thiz, name, nameIsType, encoder, pid, uid);
+void callOriginalSetup(JNIEnv* env, jobject thiz, jstring name, jboolean nameIsType,
+                       jboolean encoder, jint pid, jint uid) {
+  if (g_setupArity == SetupArity::Legacy3)
+    o_setup3(env, thiz, name, nameIsType, encoder);
+  else if (g_setupArity == SetupArity::Api31Plus5)
+    o_setup5(env, thiz, name, nameIsType, encoder, pid, uid);
+}
+
+void handleSetupResult(JNIEnv* env, jobject thiz, jstring name, jboolean nameIsType,
+                       jboolean encoder, jint pid, jint uid) {
   if (env->ExceptionCheck() || encoder)
     return;
   std::string n = jstr(env, name);
   if (n.rfind("video/", 0) != 0 && n.find("amlogic") == std::string::npos)
-    return; // only video decoders by name/type are of interest
-  CodecState* s = findState(env, thiz, true);
-  std::lock_guard<std::mutex> g(s->lock);
-  s->name = n;
-  s->nameIsType = nameIsType;
-  s->pid = pid;
-  s->uid = uid;
-  s->setupKnown = true;
+    return;
+  std::shared_ptr<CodecSlot> slot = g_registry.find(env, thiz, true);
+  if (!slot)
+    return;
+  std::lock_guard<std::mutex> g(slot->lock);
+  slot->identity.name = std::move(n);
+  slot->identity.nameIsType = (nameIsType != JNI_FALSE);
+  slot->identity.known = true;
+  slot->pid = pid;
+  slot->uid = uid;
 }
 
-static void h_setCallback(JNIEnv* env, jobject thiz, jobject cb)
-{
+void h_setup3(JNIEnv* env, jobject thiz, jstring name, jboolean nameIsType, jboolean encoder) {
+  o_setup3(env, thiz, name, nameIsType, encoder);
+  handleSetupResult(env, thiz, name, nameIsType, encoder, -1, -1);
+}
+
+void h_setup5(JNIEnv* env, jobject thiz, jstring name, jboolean nameIsType, jboolean encoder,
+              jint pid, jint uid) {
+  o_setup5(env, thiz, name, nameIsType, encoder, pid, uid);
+  handleSetupResult(env, thiz, name, nameIsType, encoder, pid, uid);
+}
+
+void h_setCallback(JNIEnv* env, jobject thiz, jobject cb) {
   o_setCallback(env, thiz, cb);
   if (env->ExceptionCheck())
     return;
-  CodecState* s = findState(env, thiz, false);
-  if (!s)
+  std::shared_ptr<CodecSlot> slot = g_registry.find(env, thiz, false);
+  if (!slot)
     return;
-  std::lock_guard<std::mutex> g(s->lock);
-  if (s->callback)
-    env->DeleteGlobalRef(s->callback);
-  s->callback = cb ? env->NewGlobalRef(cb) : nullptr;
+  std::lock_guard<std::mutex> g(slot->lock);
+  if (slot->released)
+    return;
+  if (slot->callback) {
+    env->DeleteGlobalRef(slot->callback);
+    slot->callback = nullptr;
+  }
+  slot->callback = cb ? env->NewGlobalRef(cb) : nullptr;
 }
 
-// Swap the codec for the dvhe decoder before configure. Used when (a) ExoPlayer gives a DV profile 8 stream to
-// the plain HEVC decoder because the display reports no Dolby Vision (LLDV: HDR10 only), so the DV core would
-// be off (as Kodi FEL item 6 on jarvis2), and (b) ExoPlayer picked another Amlogic DV decoder (dav1/dvav) for
-// an HEVC DV stream, because on the onn no DV decoder advertises any profile. Returns true when swapped.
-static bool swapToDvhe(JNIEnv* env, jobject thiz, CodecState* s)
-{
+// Cube 3's OMX.amlogic.dolby-vision.dvhe.decoder enforces max-concurrent-instances=1, so the
+// previous codec instance must be released before setting up the replacement dvhe instance.
+bool swapCodecTo(JNIEnv* env, jobject thiz, CodecSlot& slot, std::string_view targetName) {
+  std::string target(targetName);
   o_release(env, thiz);
-  if (env->ExceptionCheck())
-  {
+  if (env->ExceptionCheck()) {
     env->ExceptionClear();
-    LOGE("P8 swap: release failed");
+    LOGE("swap to %s: release failed", target.c_str());
     return false;
   }
-  jstring dv = env->NewStringUTF(kDvheDecoder);
-  o_setup(env, thiz, dv, JNI_FALSE, JNI_FALSE, s->pid, s->uid);
+
+  jstring dv = env->NewStringUTF(target.c_str());
+  callOriginalSetup(env, thiz, dv, JNI_FALSE, JNI_FALSE, slot.pid, slot.uid);
   env->DeleteLocalRef(dv);
-  if (env->ExceptionCheck())
-  {
+
+  if (env->ExceptionCheck()) {
     env->ExceptionClear();
-    LOGE("P8 swap: %s setup failed, back to %s", kDvheDecoder, s->name.c_str());
-    jstring orig = env->NewStringUTF(s->name.c_str());
-    o_setup(env, thiz, orig, s->nameIsType, JNI_FALSE, s->pid, s->uid);
+    LOGE("swap to %s failed, rolling back to %s", target.c_str(), slot.identity.name.c_str());
+    jstring orig = env->NewStringUTF(slot.identity.name.c_str());
+    callOriginalSetup(env, thiz, orig, slot.identity.nameIsType ? JNI_TRUE : JNI_FALSE, JNI_FALSE,
+                      slot.pid, slot.uid);
     env->DeleteLocalRef(orig);
-    if (s->callback && !env->ExceptionCheck())
-      o_setCallback(env, thiz, s->callback);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      LOGE("swap rollback to %s failed", slot.identity.name.c_str());
+      slot.identity = {};
+      return false;
+    }
+    if (slot.callback) {
+      o_setCallback(env, thiz, slot.callback);
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGE("swap rollback setCallback failed");
+      }
+    }
     return false;
   }
-  if (s->callback)
-    o_setCallback(env, thiz, s->callback);
-  if (env->ExceptionCheck())
-  {
-    env->ExceptionClear();
-    LOGE("P8 swap: setCallback failed");
+
+  if (slot.callback) {
+    o_setCallback(env, thiz, slot.callback);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      LOGE("swap to %s: setCallback failed", target.c_str());
+    }
   }
-  s->name = kDvheDecoder;
-  s->nameIsType = false;
+
+  slot.identity.name = std::move(target);
+  slot.identity.nameIsType = false;
+  slot.identity.known = true;
   return true;
 }
 
-static void h_configure(JNIEnv* env, jobject thiz, jobjectArray keys, jobjectArray values,
-                        jobject surface, jobject crypto, jobject descrambler, jint flags)
-{
+void closeStreamLocked(CodecSlot& slot, const char* why) {
+  if (auto* active = std::get_if<StateActiveFel>(&slot.stream))
+    active->handle.reset(why);
+  slot.stream = StateInactive{};
+}
+
+void h_configure(JNIEnv* env, jobject thiz, jobjectArray keys, jobjectArray values, jobject surface,
+                 jobject crypto, jobject descrambler, jint flags) {
   std::string mime;
   int profile = -1, width = 0, height = 0, profileIdx = -1, mimeIdx = -1;
   jsize n = keys ? env->GetArrayLength(keys) : 0;
-  for (jsize i = 0; i < n; i++)
-  {
-    jstring k = (jstring)env->GetObjectArrayElement(keys, i);
+  for (jsize i = 0; i < n; i++) {
+    jstring k = static_cast<jstring>(env->GetObjectArrayElement(keys, i));
     std::string key = jstr(env, k);
     env->DeleteLocalRef(k);
     jobject v = env->GetObjectArrayElement(values, i);
-    if (key == "mime" && v)
-    {
-      mime = jstr(env, (jstring)v);
+    if (key == "mime" && v) {
+      mime = jstr(env, static_cast<jstring>(v));
       mimeIdx = i;
-    }
-    else if (key == "profile")
-    {
+    } else if (key == "profile") {
       intValue(env, v, &profile);
       profileIdx = i;
-    }
-    else if (key == "width")
+    } else if (key == "width") {
       intValue(env, v, &width);
-    else if (key == "height")
+    } else if (key == "height") {
       intValue(env, v, &height);
+    }
     if (v)
       env->DeleteLocalRef(v);
   }
 
   bool encoder = (flags & 1) != 0; // CONFIGURE_FLAG_ENCODE
-  if (g_libOk && !encoder && mime == "video/hevc" && profile == kDvheSt && surface && !crypto &&
-      mimeIdx >= 0)
-  {
-    CodecState* s = findState(env, thiz, false);
-    bool swapped = false;
-    if (s)
+  bool wantSlot = !encoder && (mime == kMimeDolbyVision || mime == kMimeHevc);
+  std::shared_ptr<CodecSlot> slot = g_registry.find(env, thiz, wantSlot);
+
+  ConfigurePlan plan{};
+  if (slot) {
+    bool released = false;
     {
-      std::lock_guard<std::mutex> g(s->lock);
-      if (s->setupKnown && s->name == kHevcDecoder)
-        swapped = swapToDvhe(env, thiz, s);
+      std::lock_guard<std::mutex> g(slot->lock);
+      if (slot->released) {
+        released = true;
+      } else {
+        closeStreamLocked(*slot, "reconfigure");
+
+        ConfigureRequest req{};
+        req.mime = mime;
+        req.profile = profile;
+        req.width = width;
+        req.height = height;
+        req.hasSurface = (surface != nullptr);
+        req.hasCrypto = (crypto != nullptr);
+        req.encoder = encoder;
+        req.felReady = g_felReady;
+
+        plan = planConfigure(slot->identity, req);
+        if (plan.swapCodec) {
+          std::string was = slot->identity.name;
+          bool swapped = swapCodecTo(env, thiz, *slot, plan.swapTarget);
+          plan = finalizeSwapResult(plan, swapped);
+          LOGI("configure %s profile 0x%x (%dx%d) on %s: %s", mime.c_str(), profile, width, height,
+               was.c_str(), swapped ? "swapped to dvhe decoder" : "swap failed, left as is");
+        }
+      }
     }
-    LOGI("configure video/hevc with DV profile 8 (%dx%d): %s", width, height,
-         swapped ? "swapped to the dvhe decoder" : "swap not possible, HDR10 base layer");
-    if (swapped)
-    {
-      jstring dvMime = env->NewStringUTF("video/dolby-vision");
+    if (released)
+      slot.reset();
+  }
+
+  if (plan.rewriteMime && mimeIdx >= 0) {
+    std::string targetMime(plan.targetMime);
+    if (jstring dvMime = env->NewStringUTF(targetMime.c_str())) {
       env->SetObjectArrayElement(values, mimeIdx, dvMime);
       env->DeleteLocalRef(dvMime);
-      mime = "video/dolby-vision";
+    } else if (env->ExceptionCheck()) {
+      env->ExceptionClear();
     }
-    o_configure(env, thiz, keys, values, surface, crypto, descrambler, flags);
-    return;
   }
-  if (mime == "video/dolby-vision" && !encoder)
-  {
-    CodecState* s = findState(env, thiz, true);
-    std::lock_guard<std::mutex> g(s->lock);
-    closeHandleLocked(s, "reconfigure");
-    if (g_libOk && isHevcDvProfile(profile) && surface && !crypto && s->setupKnown &&
-        s->name != kDvheDecoder && s->name.rfind(kAmlDvPrefix, 0) == 0 &&
-        s->name.find(".secure") == std::string::npos)
-    {
-      std::string was = s->name;
-      bool swapped = swapToDvhe(env, thiz, s);
-      LOGI("configure video/dolby-vision profile 0x%x on %s: %s", profile, was.c_str(),
-           swapped ? "swapped to the dvhe decoder" : "swap failed, left as is");
-    }
-    s->width = width;
-    s->height = height;
-    s->candidate = g_libOk && profile == kDvheDtb && surface && !crypto;
-    LOGI("configure %s profile 0x%x %dx%d surface %d crypto %d -> %s", mime.c_str(), profile, width,
-         height, surface != nullptr, crypto != nullptr,
-         s->candidate ? "P7: FEL/convert path, profile -> DvheSt" : "untouched");
-    if (s->candidate && profileIdx >= 0)
-    {
-      jobject p = newInteger(env, kDvheSt);
+  if (plan.rewriteProfile && profileIdx >= 0) {
+    if (jobject p = newInteger(env, plan.targetProfile)) {
       env->SetObjectArrayElement(values, profileIdx, p);
       env->DeleteLocalRef(p);
     }
   }
-  else if (!mime.empty() && mime.rfind("video/", 0) == 0)
-  {
-    LOGI("configure %s profile 0x%x %dx%d: not DV, untouched", mime.c_str(), profile, width, height);
+
+  if (mime == kMimeDolbyVision || plan.rewriteMime) {
+    const char* action =
+        plan.activateP7Fel ? "P7: FEL/convert path, profile -> DvheSt"
+                           : ((plan.swapCodec || plan.rewriteMime) ? "swapped to dvhe" : "untouched");
+    LOGI("configure %s profile 0x%x %dx%d surface %d crypto %d -> %s",
+         plan.rewriteMime ? "video/dolby-vision" : mime.c_str(), profile, width, height,
+         surface != nullptr, crypto != nullptr, action);
+  } else if (!mime.empty() && startsWith(mime, "video/")) {
+    LOGI("configure %s profile 0x%x %dx%d: not DV, untouched", mime.c_str(), profile, width,
+         height);
   }
+
   o_configure(env, thiz, keys, values, surface, crypto, descrambler, flags);
+
+  if (slot && plan.activateP7Fel && !env->ExceptionCheck()) {
+    std::lock_guard<std::mutex> g(slot->lock);
+    if (!slot->released)
+      slot->stream = StateProbingP7{width, height, 0};
+  }
 }
 
-// first access units: decide FEL / convert / passthrough
-static void decideLocked(CodecState* s, const uint8_t* data, size_t size)
-{
-  dvfp_rpu_info info{};
-  if (F.probe(data, size, &info) != 0 || !info.has_rpu)
-  {
-    if (++s->probes >= 30)
-    {
-      LOGW("no RPU in the first %d access units: passthrough", s->probes);
-      s->decided = true;
-    }
-    return;
-  }
-  s->decided = true;
-  LOGI("probe: profile %d el_type %d has_el %d (after %d tries)", info.profile, info.el_type,
-       info.has_el, s->probes + 1);
-  if (info.profile != 7)
-  {
-    LOGI("not profile 7: passthrough");
-    return;
-  }
-  if (info.el_type == DVFP_EL_FEL && F.available() == 1)
-  {
-    s->h = F.open(s->width, s->height, DVFP_MODE_FEL);
-    if (s->h)
-    {
-      char mv[64];
-      LOGI("FEL on: %dx%d, libdvfelplay %s, dvfel %s", s->width, s->height, F.version(),
-           F.module_version(mv, sizeof mv));
-      return;
-    }
-    LOGW("dvfp_open FEL failed, converting to 8.1 instead");
-  }
-  else
-  {
-    LOGI("%s: converting to 8.1", info.el_type == DVFP_EL_FEL ? "FEL but dvfel unavailable" : "MEL");
-  }
-  s->h = F.open(s->width, s->height, DVFP_MODE_CONVERT);
-  if (!s->h)
-    LOGE("dvfp_open CONVERT failed: passthrough (raw P7 RPU)");
-}
-
-static void h_queueInputBuffer(JNIEnv* env, jobject thiz, jint index, jint offset, jint size,
-                               jlong ptsUs, jint flags)
-{
-  CodecState* s = findState(env, thiz, false);
-  if (!s || !s->candidate || size <= 0 || (flags & kBufferFlagCodecConfig))
-  {
+void h_queueInputBuffer(JNIEnv* env, jobject thiz, jint index, jint offset, jint size, jlong ptsUs,
+                        jint flags) {
+  std::shared_ptr<CodecSlot> slot = g_registry.find(env, thiz, false);
+  if (!slot || size <= 0 || (flags & kBufferFlagCodecConfig)) {
     o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
     return;
   }
-  std::lock_guard<std::mutex> g(s->lock);
+
+  std::unique_lock<std::mutex> lk(slot->lock);
+  if (std::holds_alternative<StateInactive>(slot->stream) ||
+      std::holds_alternative<StatePassthrough>(slot->stream)) {
+    lk.unlock();
+    o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
+    return;
+  }
+
   jobject bb = o_getBuffer(env, thiz, JNI_TRUE, index);
-  if (env->ExceptionCheck() || !bb)
-  {
+  if (env->ExceptionCheck() || !bb) {
     env->ExceptionClear();
     LOGW("getBuffer(%d) failed", index);
+    lk.unlock();
     o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
     return;
   }
-  uint8_t* base = (uint8_t*)env->GetDirectBufferAddress(bb);
+  uint8_t* base = static_cast<uint8_t*>(env->GetDirectBufferAddress(bb));
   jlong cap = env->GetDirectBufferCapacity(bb);
   env->DeleteLocalRef(bb);
-  if (!base || offset < 0 || (jlong)offset + size > cap)
-  {
+  if (!base || offset < 0 || static_cast<jlong>(offset) + size > cap) {
     LOGW("bad buffer %p cap %lld off %d size %d", base, (long long)cap, offset, size);
+    lk.unlock();
     o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
     return;
   }
   uint8_t* data = base + offset;
 
-  if (!s->decided)
-    decideLocked(s, data, size);
-  if (!s->h)
-  {
+  if (auto* probing = std::get_if<StateProbingP7>(&slot->stream)) {
+    FelHandle opened;
+    ProbeStepResult res = probeAndOpenFel(g_felLib.api(), probing->width, probing->height,
+                                          probing->probes, data, static_cast<size_t>(size), opened);
+    if (res == ProbeStepResult::NeedMoreAUs) {
+      lk.unlock();
+      o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
+      return;
+    }
+    if (res == ProbeStepResult::Passthrough) {
+      slot->stream = StatePassthrough{};
+      lk.unlock();
+      o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
+      return;
+    }
+    slot->stream = StateActiveFel{std::move(opened)};
+  }
+
+  auto* active = std::get_if<StateActiveFel>(&slot->stream);
+  if (!active || !active->handle) {
+    lk.unlock();
     o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
     return;
   }
 
+  const DvfpApi& api = g_felLib.api();
   const uint8_t* out = nullptr;
   size_t outSize = 0;
-  if (F.filter(s->h, data, size, &out, &outSize) != 0 || !out || !outSize)
-  {
-    F.drop(s->h);
-    s->drops++;
+  if (api.filter(active->handle.raw(), data, static_cast<size_t>(size), &out, &outSize) != 0 ||
+      !out || !outSize) {
+    api.drop(active->handle.raw());
+    active->handle.counters().drops++;
+    lk.unlock();
     o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
     return;
   }
-  if ((jlong)offset + (jlong)outSize > cap)
-  {
-    // never seen; the filtered AU (EL removed) is smaller than the input
-    s->too_big++;
-    F.drop(s->h);
+  if (static_cast<jlong>(offset) + static_cast<jlong>(outSize) > cap) {
+    active->handle.counters().tooBig++;
+    api.drop(active->handle.raw());
     LOGW("filtered AU %zu B > capacity %lld: queued unfiltered", outSize, (long long)cap - offset);
+    lk.unlock();
     o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
     return;
   }
   if (out != data)
     memmove(data, out, outSize);
-  o_queueInputBuffer(env, thiz, index, offset, (jint)outSize, ptsUs, flags);
-  if (env->ExceptionCheck())
-  {
-    F.drop(s->h);
-    s->drops++;
-    return; // the exception goes to the caller
+
+  o_queueInputBuffer(env, thiz, index, offset, static_cast<jint>(outSize), ptsUs, flags);
+  if (env->ExceptionCheck()) {
+    api.drop(active->handle.raw());
+    active->handle.counters().drops++;
+    return;
   }
-  F.commit(s->h, ptsUs);
-  s->queued++;
-  s->filtered++;
-  if ((size_t)size > outSize)
-    s->shrunk_bytes += size - outSize;
-  if (s->queued == 1 || s->queued % 2400 == 0)
-    LOGI("queued %llu (AU %d -> %zu B, pts %lld)", (unsigned long long)s->queued, size, outSize,
+
+  api.commit(active->handle.raw(), ptsUs);
+  FelCounters& c = active->handle.counters();
+  c.queued++;
+  c.filtered++;
+  if (static_cast<size_t>(size) > outSize)
+    c.shrunkBytes += static_cast<size_t>(size) - outSize;
+  if (c.queued == 1 || c.queued % 2400 == 0)
+    LOGI("queued %llu (AU %d -> %zu B, pts %lld)", (unsigned long long)c.queued, size, outSize,
          (long long)ptsUs);
 }
 
-static void h_flush(JNIEnv* env, jobject thiz)
-{
-  CodecState* s = findState(env, thiz, false);
-  if (s)
-  {
-    std::lock_guard<std::mutex> g(s->lock);
-    if (s->h)
-    {
-      LOGI("flush (queued %llu)", (unsigned long long)s->queued);
-      F.flush(s->h);
-    }
+void h_flush(JNIEnv* env, jobject thiz) {
+  if (std::shared_ptr<CodecSlot> slot = g_registry.find(env, thiz, false)) {
+    std::lock_guard<std::mutex> g(slot->lock);
+    if (auto* active = std::get_if<StateActiveFel>(&slot->stream))
+      active->handle.flush();
   }
   o_flush(env, thiz);
 }
 
-static void closeFor(JNIEnv* env, jobject thiz, const char* why, bool forget)
-{
-  CodecState* s = findState(env, thiz, false);
-  if (!s)
-    return;
-  {
-    std::lock_guard<std::mutex> g(s->lock);
-    closeHandleLocked(s, why);
-    s->candidate = false;
+void closeFor(JNIEnv* env, jobject thiz, const char* why) {
+  jthrowable pending = env->ExceptionCheck() ? env->ExceptionOccurred() : nullptr;
+  if (pending)
+    env->ExceptionClear();
+  if (std::shared_ptr<CodecSlot> slot = g_registry.find(env, thiz, false)) {
+    std::lock_guard<std::mutex> g(slot->lock);
+    closeStreamLocked(*slot, why);
   }
-  if (forget)
-    dropState(env, thiz);
+  if (pending) {
+    env->Throw(pending);
+    env->DeleteLocalRef(pending);
+  }
 }
 
-static void h_stop(JNIEnv* env, jobject thiz)
-{
-  o_stop(env, thiz); // decoder first: no more output into the FEL path
-  closeFor(env, thiz, "stop", false);
+void h_stop(JNIEnv* env, jobject thiz) {
+  o_stop(env, thiz);
+  closeFor(env, thiz, "stop");
 }
 
-static void h_reset(JNIEnv* env, jobject thiz)
-{
+void h_reset(JNIEnv* env, jobject thiz) {
   o_reset(env, thiz);
-  closeFor(env, thiz, "reset", false);
+  closeFor(env, thiz, "reset");
 }
 
-static void h_release(JNIEnv* env, jobject thiz)
-{
+void h_release(JNIEnv* env, jobject thiz) {
   o_release(env, thiz);
-  closeFor(env, thiz, "release", true);
+  jthrowable pending = env->ExceptionCheck() ? env->ExceptionOccurred() : nullptr;
+  if (pending)
+    env->ExceptionClear();
+  g_registry.drop(env, thiz);
+  if (pending) {
+    env->Throw(pending);
+    env->DeleteLocalRef(pending);
+  }
 }
 
-// ---- library loading ----
-static std::vector<uint8_t> g_libBytes;
+jobject h_getBufferProbe(JNIEnv* env, jobject thiz, jboolean input, jint index) {
+  return o_getBuffer(env, thiz, input, index);
+}
 
-static bool readLib(int dirfd)
-{
-  int fd = openat(dirfd, kLibName, O_RDONLY | O_CLOEXEC);
-  if (fd < 0)
+SetupArity probeSetupArity(JNIEnv* env, jclass mc) {
+  if (env->GetMethodID(mc, "native_setup", "(Ljava/lang/String;ZZ)V") != nullptr)
+    return SetupArity::Legacy3;
+  if (env->ExceptionCheck())
+    env->ExceptionClear();
+
+  if (env->GetMethodID(mc, "native_setup", "(Ljava/lang/String;ZZII)V") != nullptr)
+    return SetupArity::Api31Plus5;
+  if (env->ExceptionCheck())
+    env->ExceptionClear();
+
+  return SetupArity::Unknown;
+}
+
+bool installMediaCodecHooks(zygisk::Api* api, JNIEnv* env) {
+  jclass mc = env->FindClass("android/media/MediaCodec");
+  if (!mc) {
+    if (env->ExceptionCheck())
+      env->ExceptionClear();
+    LOGE("MediaCodec class not found: not hooking");
     return false;
-  struct stat st;
-  bool ok = fstat(fd, &st) == 0 && st.st_size > 0;
-  if (ok)
-  {
-    g_libBytes.resize(st.st_size);
-    size_t got = 0;
-    while (got < g_libBytes.size())
-    {
-      ssize_t r = read(fd, g_libBytes.data() + got, g_libBytes.size() - got);
-      if (r <= 0)
-        break;
-      got += r;
+  }
+
+  g_setupArity = probeSetupArity(env, mc);
+  if (g_setupArity == SetupArity::Unknown) {
+    env->DeleteLocalRef(mc);
+    LOGE("MediaCodec.native_setup signature not recognized: not hooking");
+    return false;
+  }
+
+  const char* setupSig =
+      (g_setupArity == SetupArity::Legacy3) ? "(Ljava/lang/String;ZZ)V" : "(Ljava/lang/String;ZZII)V";
+  void* setupHook = (g_setupArity == SetupArity::Legacy3) ? reinterpret_cast<void*>(h_setup3)
+                                                          : reinterpret_cast<void*>(h_setup5);
+
+  JNINativeMethod hooks[9] = {
+      {"getBuffer", "(ZI)Ljava/nio/ByteBuffer;", reinterpret_cast<void*>(h_getBufferProbe)},
+      {"native_setup", setupSig, setupHook},
+      {"native_setCallback", "(Landroid/media/MediaCodec$Callback;)V",
+       reinterpret_cast<void*>(h_setCallback)},
+      {"native_configure",
+       "([Ljava/lang/String;[Ljava/lang/Object;Landroid/view/Surface;Landroid/media/MediaCrypto;"
+       "Landroid/os/IHwBinder;I)V",
+       reinterpret_cast<void*>(h_configure)},
+      {"native_queueInputBuffer", "(IIIJI)V", reinterpret_cast<void*>(h_queueInputBuffer)},
+      {"native_flush", "()V", reinterpret_cast<void*>(h_flush)},
+      {"native_stop", "()V", reinterpret_cast<void*>(h_stop)},
+      {"native_reset", "()V", reinterpret_cast<void*>(h_reset)},
+      {"native_release", "()V", reinterpret_cast<void*>(h_release)},
+  };
+
+  for (const auto& entry : hooks) {
+    if (env->GetMethodID(mc, entry.name, entry.signature) == nullptr) {
+      if (env->ExceptionCheck())
+        env->ExceptionClear();
+      LOGE("MediaCodec.%s%s not found: not hooking", entry.name, entry.signature);
+      env->DeleteLocalRef(mc);
+      return false;
     }
-    ok = got == g_libBytes.size();
   }
-  close(fd);
-  if (!ok)
-    g_libBytes.clear();
-  return ok;
-}
+  env->DeleteLocalRef(mc);
 
-template <typename T>
-static bool sym(void* h, const char* name, T* out)
-{
-  *out = (T)dlsym(h, name);
-  if (!*out)
-    LOGE("missing %s", name);
-  return *out != nullptr;
-}
+  api->hookJniNativeMethods(env, "android/media/MediaCodec", hooks, 9);
 
-static bool loadLib()
-{
-  if (g_libBytes.empty())
-  {
-    LOGE("%s not read from the module dir", kLibName);
+  bool allBound = true;
+  for (const auto& entry : hooks) {
+    if (!entry.fnPtr) {
+      allBound = false;
+      LOGE("hook bind failed for %s%s", entry.name, entry.signature);
+    }
+  }
+
+  if (!allBound) {
+    std::vector<JNINativeMethod> rollback;
+    for (const auto& entry : hooks) {
+      if (entry.fnPtr)
+        rollback.push_back(entry);
+    }
+    if (!rollback.empty())
+      api->hookJniNativeMethods(env, "android/media/MediaCodec", rollback.data(),
+                                static_cast<int>(rollback.size()));
+    LOGE("MediaCodec hooks incomplete: rolled back %zu partial hooks", rollback.size());
     return false;
   }
-  int mfd = (int)syscall(__NR_memfd_create, kLibName, 1 /* MFD_CLOEXEC */);
-  if (mfd < 0)
-  {
-    LOGE("memfd_create failed");
-    return false;
-  }
-  size_t done = 0;
-  while (done < g_libBytes.size())
-  {
-    ssize_t w = write(mfd, g_libBytes.data() + done, g_libBytes.size() - done);
-    if (w <= 0)
-      break;
-    done += w;
-  }
-  std::vector<uint8_t>().swap(g_libBytes);
-  android_dlextinfo ext{};
-  ext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
-  ext.library_fd = mfd;
-  void* h = android_dlopen_ext(kLibName, RTLD_NOW, &ext);
-  close(mfd);
-  if (!h)
-  {
-    LOGE("dlopen %s: %s", kLibName, dlerror());
-    return false;
-  }
-  bool ok = sym(h, "dvfp_api_version", &F.api_version) && sym(h, "dvfp_version", &F.version) &&
-            sym(h, "dvfp_available", &F.available) &&
-            sym(h, "dvfp_module_version", &F.module_version) && sym(h, "dvfp_probe", &F.probe) &&
-            sym(h, "dvfp_open", &F.open) && sym(h, "dvfp_close", &F.close) &&
-            sym(h, "dvfp_filter", &F.filter) && sym(h, "dvfp_commit", &F.commit) &&
-            sym(h, "dvfp_drop", &F.drop) && sym(h, "dvfp_flush", &F.flush) &&
-            sym(h, "dvfp_get_stats", &F.get_stats);
-  if (ok && F.api_version() != 1)
-  {
-    LOGE("libdvfelplay API %d, need 1", F.api_version());
-    ok = false;
-  }
-  if (ok)
-  {
-    char mv[64];
-    LOGI("libdvfelplay %s loaded, dvfel module '%s', available %d", F.version(),
-         F.module_version(mv, sizeof mv), F.available());
-  }
-  return ok;
+
+  o_getBuffer = reinterpret_cast<decltype(o_getBuffer)>(hooks[0].fnPtr);
+  if (g_setupArity == SetupArity::Legacy3)
+    o_setup3 = reinterpret_cast<decltype(o_setup3)>(hooks[1].fnPtr);
+  else
+    o_setup5 = reinterpret_cast<decltype(o_setup5)>(hooks[1].fnPtr);
+  o_setCallback = reinterpret_cast<decltype(o_setCallback)>(hooks[2].fnPtr);
+  o_configure = reinterpret_cast<decltype(o_configure)>(hooks[3].fnPtr);
+  o_queueInputBuffer = reinterpret_cast<decltype(o_queueInputBuffer)>(hooks[4].fnPtr);
+  o_flush = reinterpret_cast<decltype(o_flush)>(hooks[5].fnPtr);
+  o_stop = reinterpret_cast<decltype(o_stop)>(hooks[6].fnPtr);
+  o_reset = reinterpret_cast<decltype(o_reset)>(hooks[7].fnPtr);
+  o_release = reinterpret_cast<decltype(o_release)>(hooks[8].fnPtr);
+
+  LOGI("MediaCodec hooks installed (setup=%s, configure %p queue %p flush %p stop %p reset %p "
+       "release %p)",
+       g_setupArity == SetupArity::Legacy3 ? "3-arg" : "5-arg", hooks[3].fnPtr, hooks[4].fnPtr,
+       hooks[5].fnPtr, hooks[6].fnPtr, hooks[7].fnPtr, hooks[8].fnPtr);
+  return true;
 }
 
-// ---- Zygisk ----
-class StremioFel : public zygisk::ModuleBase
-{
+class StremioFel : public zygisk::ModuleBase {
 public:
-  void onLoad(zygisk::Api* api, JNIEnv* env) override
-  {
+  void onLoad(zygisk::Api* api, JNIEnv* env) override {
     api_ = api;
     env_ = env;
   }
 
-  void preAppSpecialize(zygisk::AppSpecializeArgs* args) override
-  {
+  void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
     std::string name = jstr(env_, args->nice_name);
     target_ = false;
-    for (const char* pkg : kTargetPackages)
+    for (const char* pkg : kTargetPackages) {
       if (name == pkg)
         target_ = true;
-    if (!target_)
-    {
+    }
+    if (!target_) {
       api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
       return;
     }
+    appDataDir_ = jstr(env_, args->app_data_dir);
     int dirfd = api_->getModuleDir();
-    if (dirfd < 0 || !readLib(dirfd))
+    if (dirfd < 0 || !g_felLib.stageFromModuleDir(dirfd))
       LOGE("cannot read %s from the module dir", kLibName);
     if (dirfd >= 0)
       close(dirfd);
   }
 
-  void postAppSpecialize(const zygisk::AppSpecializeArgs*) override
-  {
+  void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
     if (!target_)
       return;
-#if defined(__arm__)
-    g_libOk = loadLib();
-#else
-    LOGW("64-bit process: libdvfelplay is 32-bit only, FEL off");
-    g_libOk = false;
-#endif
-    if (!g_libOk)
-      return; // leave MediaCodec alone
-    JNINativeMethod m[] = {
-        {"native_configure",
-         "([Ljava/lang/String;[Ljava/lang/Object;Landroid/view/Surface;Landroid/media/MediaCrypto;"
-         "Landroid/os/IHwBinder;I)V",
-         (void*)h_configure},
-        {"native_queueInputBuffer", "(IIIJI)V", (void*)h_queueInputBuffer},
-        {"getBuffer", "(ZI)Ljava/nio/ByteBuffer;", nullptr},
-        {"native_flush", "()V", (void*)h_flush},
-        {"native_stop", "()V", (void*)h_stop},
-        {"native_reset", "()V", (void*)h_reset},
-        {"native_release", "()V", (void*)h_release},
-    };
-    // getBuffer: a pass-through hook, only to get the original pointer (used to reach the input buffer)
-    JNINativeMethod get[] = {{"getBuffer", "(ZI)Ljava/nio/ByteBuffer;", (void*)h_getBufferProbe}};
-    api_->hookJniNativeMethods(env_, "android/media/MediaCodec", get, 1);
-    o_getBuffer = (jobject(*)(JNIEnv*, jobject, jboolean, jint))get[0].fnPtr;
-    if (!o_getBuffer)
-    {
-      LOGE("MediaCodec.getBuffer native not found: not hooking");
-      g_libOk = false;
+    if (!g_felLib.load(appDataDir_)) {
+      g_felReady = false;
       return;
     }
-
-    JNINativeMethod hooks[] = {m[0], m[1], m[3], m[4], m[5], m[6],
-                               {"native_setup", "(Ljava/lang/String;ZZII)V", (void*)h_setup},
-                               {"native_setCallback", "(Landroid/media/MediaCodec$Callback;)V",
-                                (void*)h_setCallback}};
-    api_->hookJniNativeMethods(env_, "android/media/MediaCodec", hooks, 8);
-    o_setup = (decltype(o_setup))hooks[6].fnPtr;
-    o_setCallback = (decltype(o_setCallback))hooks[7].fnPtr;
-    o_configure = (decltype(o_configure))hooks[0].fnPtr;
-    o_queueInputBuffer = (decltype(o_queueInputBuffer))hooks[1].fnPtr;
-    o_flush = (decltype(o_flush))hooks[2].fnPtr;
-    o_stop = (decltype(o_stop))hooks[3].fnPtr;
-    o_reset = (decltype(o_reset))hooks[4].fnPtr;
-    o_release = (decltype(o_release))hooks[5].fnPtr;
-    bool all = o_configure && o_queueInputBuffer && o_flush && o_stop && o_reset && o_release &&
-               o_setup && o_setCallback;
-    LOGI("MediaCodec hooks %s (configure %p queue %p flush %p stop %p reset %p release %p)",
-         all ? "installed" : "INCOMPLETE", hooks[0].fnPtr, hooks[1].fnPtr, hooks[2].fnPtr,
-         hooks[3].fnPtr, hooks[4].fnPtr, hooks[5].fnPtr);
-    if (!all)
-      g_libOk = false; // configure (if hooked) then never marks a codec as candidate
+    g_felReady = installMediaCodecHooks(api_, env_);
   }
 
 private:
-  static jobject h_getBufferProbe(JNIEnv* env, jobject thiz, jboolean input, jint index)
-  {
-    return o_getBuffer(env, thiz, input, index);
-  }
   zygisk::Api* api_ = nullptr;
   JNIEnv* env_ = nullptr;
   bool target_ = false;
+  std::string appDataDir_;
 };
+
+} // namespace
 
 REGISTER_ZYGISK_MODULE(StremioFel)
