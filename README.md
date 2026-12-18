@@ -4,7 +4,7 @@
 
 No LSPosed is needed, and nothing in Stremio's APK is changed. Turn the module off or remove it and Stremio is stock again.
 
-Adapted from kushmint's [ONN4k-StremioPatchModule](https://github.com/kushmint/ONN4k-StremioPatchModule) (`onn_stremio_fel`), adding OpenMAX (`OMX.amlogic.*`) support alongside Codec2 (`c2.amlogic.*`), Android 9 `native_setup` 3-arg ABI probing, `video/hevc` P7/P8 fallback upgrade with rollback protection, and `code_cache` library loading fallback for FireOS SELinux policies.
+Adapted from [kushmint](https://www.reddit.com/user/kushmint/)'s [ONN4k-StremioPatchModule](https://github.com/kushmint/ONN4k-StremioPatchModule) (`onn_stremio_fel`), using the Fire TV Cube 3 `dvfel.ko` kernel interface and `libdvfelplay` work from [signde/firetv-passthrough](https://github.com/signde/firetv-passthrough), adding OpenMAX (`OMX.amlogic.*`) support alongside Codec2 (`c2.amlogic.*`), Android 9 `native_setup` 3-arg ABI probing, `video/hevc` P7/P8 fallback upgrade with rollback protection, and `code_cache` library loading fallback for FireOS SELinux policies.
 
 ## What you need
 
@@ -65,6 +65,11 @@ Needs Android NDK (auto-detected from `$NDK`, `$ANDROID_NDK_HOME`, `$ANDROID_NDK
 ```
 
 When a C++17 host compiler (`g++` or `clang++`) is in `PATH`, `build.sh` compiles and runs `tests/codec_policy_test.cpp` before building the NDK binaries (`zygisk/armeabi-v7a.so` and `zygisk/arm64-v8a.so`).
+
+## Credits
+
+- **[kushmint](https://www.reddit.com/user/kushmint/)** for the original Zygisk `MediaCodec` hook modules (`ONN4k-StremioPatchModule` / `ONN4k-SynclerPatchModule`).
+- **[signde/firetv-passthrough](https://github.com/signde/firetv-passthrough)** for the Fire TV Cube 3 `dvfel.ko` kernel helper, `/dev/dvfel` interface, and `libdvfelplay` integration.
 
 ## License
 
