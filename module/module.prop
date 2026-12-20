@@ -4,3 +4,4 @@ version=2026.12.18.1
 versionCode=2026121801
 author=kushmint, daivietpda
 description=Dolby Vision profile 7 FEL in Stremio's built-in ExoPlayer on Fire TV Cube 3 (needs Zygisk and active dvfel.ko).
+updateJson=https://raw.githubusercontent.com/daivietpda/Cube3-StremioPatchModule/main/update.json
